@@ -7,6 +7,8 @@ import { explainModelNotInPlan } from "./provider-error.js"
 const PROVIDER_ID = "command-code"
 const PACKAGE = "@opencode/ai/providers/openai-compatible"
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const
+const SESSION_ID_HEADER = "CommandCode-Session-Id"
+const MAX_SESSION_ID_LENGTH = 256
 
 export default Plugin.define({
   id: "command-code.provider",
@@ -17,6 +19,20 @@ export default Plugin.define({
     } catch (error) {
       console.error(discoveryError(error))
     }
+
+    await ctx.session.hook(
+      "model.request",
+      (event) => {
+        const existingKey = Object.keys(event.headers).find(
+          (key) => key.toLowerCase() === SESSION_ID_HEADER.toLowerCase(),
+        )
+        if (existingKey && event.headers[existingKey]?.trim()) return
+        if (existingKey) delete event.headers[existingKey]
+        const sessionID = (event.sessionID?.trim() || crypto.randomUUID()).slice(0, MAX_SESSION_ID_LENGTH)
+        event.headers[SESSION_ID_HEADER] = sessionID
+      },
+      { providerID: PROVIDER_ID },
+    )
 
     await ctx.session.hook(
       "http.response",
