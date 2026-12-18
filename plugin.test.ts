@@ -1,9 +1,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import plugin from "./index.js"
+import { MODEL_NOT_IN_PLAN_MESSAGE } from "./provider-error.js"
 import { CMD_USAGE_COMMAND, CommandCodeUsage } from "./rpc.js"
 
-test("registers the provider, connect methods, models, variants, and error hook", async (t) => {
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+test("registers the provider, connect methods, models, variants, and session hooks", async (t) => {
   const originalFetch = globalThis.fetch
   t.after(() => { globalThis.fetch = originalFetch })
   globalThis.fetch = async () => Response.json({ data: [{ id: "openai/gpt:test", context_length: 64_000 }] })
@@ -12,8 +15,7 @@ test("registers the provider, connect methods, models, variants, and error hook"
   const integration: Record<string, unknown> = {}
   const provider: Record<string, unknown> = { settings: {} }
   const models = new Map<string, Record<string, any>>()
-  let responseHook: ((event: { response: Response }) => Promise<void>) | undefined
-  let hookOptions: unknown
+  const hooks = new Map<string, { callback: (event: any) => Promise<void> | void; options: unknown }>()
 
   const ctx = {
     integration: {
@@ -33,9 +35,8 @@ test("registers the provider, connect methods, models, variants, and error hook"
       }),
     },
     session: {
-      hook: async (_name: string, callback: typeof responseHook, options: unknown) => {
-        responseHook = callback
-        hookOptions = options
+      hook: async (name: string, callback: (event: any) => Promise<void> | void, options: unknown) => {
+        hooks.set(name, { callback, options })
       },
     },
     rpc: { register: async () => {} },
@@ -53,11 +54,62 @@ test("registers the provider, connect methods, models, variants, and error hook"
   assert.equal(integration.name, "Command Code")
   assert.equal(provider.name, "Command Code")
   assert.equal(provider.package, "@opencode/ai/providers/openai-compatible")
-  assert.deepEqual(hookOptions, { providerID: "command-code" })
-  assert.ok(responseHook)
   assert.deepEqual(models.get("openai/gpt:test")?.variants.map((item: any) => item.body.reasoning_effort), [
     "low", "medium", "high", "xhigh", "max",
   ])
+
+  const requestHook = hooks.get("model.request")
+  assert.ok(requestHook)
+  assert.deepEqual(requestHook.options, { providerID: "command-code" })
+
+  // Uses event.sessionID when present
+  const withSessionEvent = { sessionID: "ses_abc123", headers: {} as Record<string, string> }
+  await requestHook.callback(withSessionEvent)
+  assert.equal(withSessionEvent.headers["CommandCode-Session-Id"], "ses_abc123")
+
+  // Truncates sessionID to 256 characters
+  const longSessionID = "s".repeat(300)
+  const longSessionEvent = { sessionID: longSessionID, headers: {} as Record<string, string> }
+  await requestHook.callback(longSessionEvent)
+  assert.equal(longSessionEvent.headers["CommandCode-Session-Id"], "s".repeat(256))
+
+  // Falls back to a valid UUID when sessionID is missing or blank
+  const missingSessionEvent = { sessionID: "", headers: {} as Record<string, string> }
+  await requestHook.callback(missingSessionEvent)
+  assert.match(missingSessionEvent.headers["CommandCode-Session-Id"], UUID_PATTERN)
+
+  // Does not overwrite an existing CommandCode-Session-Id header (exact or different casing)
+  const existingHeaderEvent = {
+    sessionID: "ses_new",
+    headers: { "CommandCode-Session-Id": "ses_existing" } as Record<string, string>,
+  }
+  await requestHook.callback(existingHeaderEvent)
+  assert.equal(existingHeaderEvent.headers["CommandCode-Session-Id"], "ses_existing")
+
+  const existingLowercaseHeaderEvent = {
+    sessionID: "ses_new",
+    headers: { "commandcode-session-id": "ses_existing_lower" } as Record<string, string>,
+  }
+  await requestHook.callback(existingLowercaseHeaderEvent)
+  assert.equal(existingLowercaseHeaderEvent.headers["commandcode-session-id"], "ses_existing_lower")
+  assert.equal(existingLowercaseHeaderEvent.headers["CommandCode-Session-Id"], undefined)
+
+  // Existing http.response hook continues working
+  const responseHook = hooks.get("http.response")
+  assert.ok(responseHook)
+  assert.deepEqual(responseHook.options, { providerID: "command-code" })
+
+  const responseEvent = {
+    response: Response.json(
+      { error: { code: "MODEL_NOT_IN_PLAN", message: "not enabled" } },
+      { status: 403 },
+    ),
+  }
+  await responseHook.callback(responseEvent)
+  assert.equal(responseEvent.response.status, 403)
+  assert.deepEqual(await responseEvent.response.json(), {
+    error: { code: "MODEL_NOT_IN_PLAN", message: MODEL_NOT_IN_PLAN_MESSAGE },
+  })
 })
 
 test("catalog failure does not prevent plugin setup", async (t) => {
